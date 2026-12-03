@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://openreview.net/forum?id=hXktXOmwp6"><img src="https://img.shields.io/badge/NeurIPS_2026-Accepted_%C2%B7_E%26D-2563eb?style=flat-square" alt="Accepted at NeurIPS 2026, Evaluations & Datasets Track"></a>
-  <a href="https://huggingface.co/datasets/BrainTRACE-anon/BrainTRACE"><img src="https://img.shields.io/badge/%F0%9F%A4%97-Dataset-f5c451?style=flat-square" alt="Hugging Face dataset"></a>
+  <a href="https://huggingface.co/datasets/lanqz7766/BrainTRACE"><img src="https://img.shields.io/badge/%F0%9F%A4%97-Dataset-f5c451?style=flat-square" alt="Hugging Face dataset"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/Code-Apache--2.0-64748b?style=flat-square" alt="Code license: Apache-2.0"></a>
 </p>
 
@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://arxiv.org/abs/2610.06571">Paper / arXiv</a> ·
   <a href="https://openreview.net/forum?id=hXktXOmwp6">OpenReview</a> ·
-  <a href="https://huggingface.co/datasets/BrainTRACE-anon/BrainTRACE">Dataset</a> ·
+  <a href="https://huggingface.co/datasets/lanqz7766/BrainTRACE">Dataset</a> ·
   <a href="#key-results">Results</a> · <a href="#get-started">Get started</a> · <a href="#citation">Citation</a>
 </p>
 
@@ -66,7 +66,7 @@ BrainTRACE benchmarks longitudinal, multimodal, and volumetric reasoning over br
 
 ## Get started
 
-Download the [benchmark metadata](https://huggingface.co/datasets/BrainTRACE-anon/BrainTRACE) and obtain [MR-RATE](https://huggingface.co/datasets/Forithmus/MR-RATE) under its Data Use Agreement. MRI imagery is not redistributed.
+Download the [benchmark metadata](https://huggingface.co/datasets/lanqz7766/BrainTRACE) and obtain [MR-RATE](https://huggingface.co/datasets/Forithmus/MR-RATE) under its Data Use Agreement. MRI imagery is not redistributed.
 
 <details>
 <summary><strong>Quickstart commands</strong></summary>
@@ -80,7 +80,7 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 
-python -c "from huggingface_hub import snapshot_download; snapshot_download('BrainTRACE-anon/BrainTRACE', repo_type='dataset', local_dir='./braintrace_dataset')"
+python -c "from huggingface_hub import snapshot_download; snapshot_download('lanqz7766/BrainTRACE', repo_type='dataset', local_dir='./braintrace_dataset')"
 ```
 
 ### 2. Render MR-RATE inputs
@@ -94,36 +94,41 @@ python reproduction/render_images.py \
   --out-root ./braintrace_dataset
 ```
 
-### 3. Run a VLM
+### 3. Inspect inputs, then run a VLM
 
-Set `OPENAI_API_KEY` in your shell for this OpenAI example and the default scoring judge.
-
-```bash
-python eval/vlm_eval_api.py \
-  --model gpt-5.4 \
-  --provider openai \
-  --sample-file ./braintrace_dataset/data/test.parquet \
-  --images-root ./braintrace_dataset/images \
-  --out-dir ./outputs/gpt-5.4/main_outputs \
-  --reasoning-effort medium \
-  --max-tokens 2048 \
-  --parallel 4 \
-  --skip-existing
-```
-
-See the [inference guide](eval/README.md) for other APIs, case reasoning, and prediction formats. Open-weight and native-volume models require separate backends.
-
-### 4. Score predictions
+The single-turn entry point handles broadQA and 3D. Inspect three rendered
+inputs first; this needs no API key or GPU:
 
 ```bash
-python scoring/score.py \
-  --dataset ./braintrace_dataset \
-  --predictions ./outputs/gpt-5.4/main_outputs \
-  --out-dir ./scores/gpt-5.4 \
-  --judge-model gpt-4o-mini-2024-07-18
+bash reproduction/reproduce.sh gpt-5.4 \
+  --dataset ./braintrace_dataset --dry-run --max-items 3
 ```
 
-Outputs include `summary.json` and judge audit records. Add `--mode closed` to score closed-form items without judge calls; use the case output directory for case-reasoning predictions. Paper comparisons require the recorded inputs and model/judge settings in the [run manifest](reproduction/leaderboard_runs.csv).
+To run those items, set `OPENAI_API_KEY`, remove `--dry-run`, and add
+`--skip-render --reasoning-effort medium`. The script then runs inference and
+closed-form scoring. Remove `--max-items 3` for all single-turn closed-form
+items. `--mode all` additionally includes open-ended items and paid judge calls.
+Case reasoning is not run by this entry point.
+
+See the [single-turn runner guide](reproduction/README.md) for Qwen commands,
+filters and output paths; the [inference guide](eval/README.md) documents the
+individual adapters. [Recovered Qwen settings](docs/OPEN_WEIGHT_ADAPTERS.md)
+distinguish historical inputs from current-input runs.
+
+### 4. Verify scoring with saved RSP predictions
+
+This check needs the downloaded metadata, but no MRI, model inference or API key:
+
+```bash
+bash reproduction/reproduce.sh qwen25-saved \
+  --dataset ./braintrace_dataset --template L4.5 --score-only \
+  --predictions reproduction/original_predictions/qwen25vl_7b/rsp.jsonl
+```
+
+Expected: **37/97 broadQA + 18/46 3D = 55/143 (38.5%)**. Outputs are under
+`outputs/qwen25-saved/scores/`. The [runner guide](reproduction/README.md) also
+includes Qwen3 (37/143, 25.9%). This rescores original saved outputs; it does not
+rerun the models. Full scoring details are in the [scoring guide](scoring/README.md).
 
 </details>
 

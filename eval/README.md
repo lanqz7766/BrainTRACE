@@ -1,93 +1,80 @@
-# `eval/` — VLM inference adapters
+# VLM inference adapters
 
-## What's here
-
-| File | Purpose |
+| File | Scope |
 |---|---|
-| `vlm_eval_api.py` | Single-turn adapter for OpenAI / Anthropic / Google. Reads a sample-file (BrainTRACE `data/test.parquet` or a per-item JSONL), feeds each item to the chosen API, writes one `<item_id>.json` of model output per item. |
-| `chain_inference_wrapper.py` | Multi-turn driver for case-level reasoning. For each case it runs 6 sequential sub-question turns through the underlying adapter (above), preserving conversational state. |
+| `vlm_eval_api.py` | Single-turn OpenAI / Anthropic / Google inputs |
+| `vlm_eval_qwen.py` | Single-turn Qwen2.5-VL / Qwen3-VL via vLLM |
+| `benchmark_inputs.py` | Shared Parquet/JSONL input, metadata and rendered-image resolution |
+| `chain_inference_wrapper.py` | Historical case-reasoning wrapper; legacy question-path JSONL only |
 
-## Adapter contract
+For the supported render/infer/score entry point, use the
+[single-turn runner](../reproduction/README.md). It passes the metadata sidecar
+automatically, selects the same subset for all phases, and defaults to closed
+scoring. The direct adapters below remain useful for custom workflows.
 
-Both scripts speak the same simple file convention:
+## Single-turn input contract
 
-- **Input**: any sample-file (parquet or JSONL) where each row carries
-  `item_id`, `question`, optional `options`, and `image_relpaths`.
-- **Output dir**: `<out_dir>/<item_id>.json` with at minimum
-  `{"item_id": ..., "output": "raw model output text"}`.
-- **Idempotent**: pass `--skip-existing` to safely re-fire on partial runs.
+Both single-turn adapters read released `data/test.parquet`, equivalent flat
+JSONL, or historical JSONL containing `question_path` (relative to `--root`).
+Parquet/flat JSONL requires `--metadata-file` with the matching model-visible
+metadata. The bundled `reproduction/metadata_v1.0.3.jsonl` covers 6,853
+single-turn rows; 70 case-reasoning rows are explicitly excluded. See the
+[metadata provenance and historical settings](../docs/OPEN_WEIGHT_ADAPTERS.md).
 
-The scoring stage (`scoring/score.py`) reads from this output dir directly.
+The current Parquet question/options remain authoritative. Labels, reference
+answers and rubrics are not included in the prompt. `image_relpaths` can contain
+a directory or individual files, relative to the dataset root; `--images-root`
+accepts either that root or its `images/` subdirectory. PNGs must first be
+rendered following the [rendering guide](../reproduction/README.md).
 
-## Examples
+Predictions are written to
+`<out-dir>/<template>/<item_id>.output.json`, with `item_id` and `raw_output`
+plus image paths/count and available runtime information. The public scorer
+reads these recursively. `--skip-existing` skips completed output files; use
+separate directories when inputs or settings change.
 
-### Closed API (OpenAI)
+## API example
+
 ```bash
 python eval/vlm_eval_api.py \
-  --model gpt-5.4 \
-  --provider openai \
+  --model gpt-5.4 --provider openai \
   --sample-file ./braintrace_dataset/data/test.parquet \
+  --metadata-file reproduction/metadata_v1.0.3.jsonl \
   --images-root ./braintrace_dataset/images \
   --out-dir ./outputs/gpt-5.4/main_outputs \
-  --max-tokens 2048 \
-  --reasoning-effort medium \
-  --parallel 4 \
-  --skip-existing
+  --max-tokens 2048 --reasoning-effort medium --parallel 4 \
+  --max-items 3 --dry-run
 ```
 
-### Closed API (Anthropic)
+Dry-run writes all prepared prompts and image paths to `input_manifest.jsonl`.
+It does not call an API or require credentials. Remove `--dry-run` and
+`--max-items` for a full single-turn run. Set the relevant API key when running
+inference. Use `--template L4.5` for RSP only. The API adapter defaults to an
+image cap of 16, subject to provider limits; this is not the historical Qwen cap.
+
+## Open-weight models
+
+The [Qwen guide](../docs/OPEN_WEIGHT_ADAPTERS.md) gives the recovered settings,
+local dry-run command, metadata boundaries and saved RSP predictions/scoring.
+vLLM/Transformers are optional for dry-run and required only for model inference.
+Other model families and native-volume models still need their own adapters;
+the Qwen adapter does not claim support for them.
+
+## Case reasoning
+
+The existing `chain_inference_wrapper.py` consumes historical JSONL records
+with `question_path` and backend question assets. It does **not** read released
+Parquet directly. It orchestrates six step calls; it does not maintain a model
+conversation across those calls. The earlier Parquet example and conversational
+state claim were incorrect. The single-turn fixes here do not modify that
+case-evaluation protocol.
+
+## Local checks
+
 ```bash
-python eval/vlm_eval_api.py \
-  --model claude-opus-4-6 \
-  --provider anthropic \
-  --sample-file ./braintrace_dataset/data/test.parquet \
-  --images-root ./braintrace_dataset/images \
-  --out-dir ./outputs/claude/main_outputs \
-  --max-tokens 2048 \
-  --parallel 4 \
-  --skip-existing
+python -m unittest discover -s tests -v
 ```
 
-### Case-level reasoning
-```bash
-python eval/chain_inference_wrapper.py \
-  --sample-file ./braintrace_dataset/data/test.parquet \
-  --images-root ./braintrace_dataset/images \
-  --out-dir ./outputs/gpt-5.4/chain_outputs \
-  --adapter-script ./eval/vlm_eval_api.py \
-  --adapter-flags "--model gpt-5.4 --provider openai --temperature 0 --max-tokens 2048 --parallel 4" \
-  --max-images 6 \
-  --mode 2d \
-  --skip-existing
-```
-
-## Open-weight VLMs
-
-The bundled adapters cover commercial APIs only. For open-weight VLMs you
-have two options:
-
-1. **Roll your own adapter** that produces the same `<item_id>.json` output
-   layout. The contract is the only thing the scorer cares about; the
-   adapter is otherwise free to use vLLM, HuggingFace transformers, or
-   anything else.
-2. **Reference our adapter set.** A representative vLLM-backed adapter for
-   the Qwen / InternVL / MedGemma / Lingshu / HuatuoGPT / Janus / LLaVA-Med
-   families is described in `docs/OPEN_WEIGHT_ADAPTERS.md` (forthcoming).
-   Native-volume models (M3D-LaMed, RadFM) consume `volume_relpath` instead
-   of `image_relpaths`.
-
-## Cost / wall-time notes
-
-The published leaderboard cost / wall-time for every API model is in
-`reproduction/leaderboard_runs.csv`. As a rough rule of thumb (USD per full
-benchmark, snappy summer-2026 pricing):
-
-| Model | broad-compatible + 3D + case-level inference cost |
-|---|---:|
-| GPT-5-mini | ~$116 |
-| Gemini 2.5 Pro | ~$147 |
-| GPT-5 (default) | ~$584 |
-| GPT-5.4 (medium) | ~$697 |
-| Claude Opus 4.6 | ~$1,200+ |
-
-Pass `--max-items N` for a smoke test before committing budget to a full run.
+This checks input parsing, target exclusion, stale metadata rejection, TP/slice
+ordering, image capping, missing-file errors, legacy JSONL and message order.
+No model inference or LLM judge is involved.

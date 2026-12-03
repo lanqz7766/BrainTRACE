@@ -10,7 +10,8 @@ Flags:
   --model          Model ID, e.g. claude-sonnet-4-7, gpt-5, gemini-2.5-pro
   --provider       {anthropic,openai,google}  — override auto-detect
   --root           Project root (default: parent of this script's directory)
-  --sample-file    JSONL items file (required)
+  --sample-file    Parquet, flat JSONL, or historical question-path JSONL
+  --metadata-file  Matching model-visible metadata for Parquet/flat JSONL
   --out-dir        Output directory (required)
   --images-root    Load canonical PNGs from <PATH>/bulk_v1/<template>/<item_id>/
                    or <PATH>/flagship/<item_id>/
@@ -20,7 +21,7 @@ Flags:
   --skip-existing  Skip items whose .output.json already exists
   --max-items      Only process first N items (for cost-controlled partial runs)
   --parallel       Number of parallel API threads (default: 1 = serial)
-  --dry-run        Load images + build prompts; print first item; skip API calls
+  --dry-run        Write all prepared prompts/image paths; skip API calls
 
 Provider auto-detection (from --model):
   claude-* | anthropic/*  → anthropic  (requires ANTHROPIC_API_KEY)
@@ -31,6 +32,8 @@ Retry policy: exponential backoff on 429 / 5xx (max 5 retries, 2→32 s).
 
 Cost estimates are rough and for progress logging only — not billing.
 """
+
+from benchmark_inputs import load_items, question_for_item, load_released_images, write_input_manifest
 
 import argparse
 import base64
@@ -216,8 +219,10 @@ def load_canonical_images(question_json: dict, images_root, max_images: int = 16
       Flagship: <images_root>/flagship/<item_id>/
 
     Returns (list[PIL.Image RGB], list[str paths]).
-    Returns ([], []) with an [err] print if the canonical dir is missing/empty.
+    Returns ([], []) with an [err] print if the legacy canonical dir is missing/empty.
     """
+    if "_image_relpaths" in question_json:
+        return load_released_images(question_json, images_root, max_images)
     item_id = question_json["item_id"]
     spec = question_json["model_image_spec"]
     ba = question_json["backend_authoring"]
@@ -622,7 +627,9 @@ def main():
                     default=str(Path(__file__).resolve().parent.parent),
                     help="Project root (default: parent of this script's directory)")
     ap.add_argument("--sample-file", required=True,
-                    help="JSONL items file (e.g. results/<run>/all_clean_items.jsonl)")
+                    help="Released Parquet, flat JSONL, or historical question-path JSONL")
+    ap.add_argument("--metadata-file", help="Model-visible metadata JSONL matching the dataset")
+    ap.add_argument("--template", help="Optional template filter, e.g. L4.5")
     ap.add_argument("--out-dir", required=True,
                     help="Output directory for per-item .output.json files")
     ap.add_argument("--images-root", default=None,
@@ -637,14 +644,14 @@ def main():
     ap.add_argument("--skip-existing", action="store_true",
                     help="Skip items whose .output.json already exists")
     ap.add_argument("--no-image", action="store_true",
-                    help="Allow items with zero images (for text-only ablation).")
+                    help="Text-only ablation: omit all images.")
     ap.add_argument("--max-items", type=int, default=None,
                     help="Only process the first N items (cost-controlled partial run)")
     ap.add_argument("--parallel", type=int, default=1,
                     help="Number of parallel API threads (default: 1 = serial). "
                          "Increase to 5–10 for throughput; watch rate limits.")
     ap.add_argument("--dry-run", action="store_true",
-                    help="Load images + build prompts; print first item; skip API calls")
+                    help="Write all prepared prompts/image paths to input_manifest.jsonl; no API calls")
     ap.add_argument("--thinking-budget", type=int, default=None,
                     help="Gemini-only: thinking_budget (0=off, -1=auto, positive=fixed budget). "
                          "Default None = SDK default (auto for 2.5+).")
@@ -730,11 +737,7 @@ def main():
             api_clients["google_system_instr"] = SYSTEM_INSTR
 
     # --- load items ---
-    items = []
-    with open(args.sample_file) as f:
-        for line in f:
-            if line.strip():
-                items.append(json.loads(line))
+    items = load_items(args.sample_file, args.metadata_file, args.template)
 
     if args.max_items is not None:
         items = items[: args.max_items]
@@ -778,26 +781,17 @@ def main():
             skipped += 1
             continue
 
-        qpath = root / rec["question_path"]
-        try:
-            with open(qpath) as fq:
-                question_json = json.load(fq)
-        except Exception as exc:
-            print(f"[warn] {item_id}: cannot load question JSON {qpath}: {exc}", flush=True)
-            continue
+        question_json = question_for_item(rec, root)
 
         if "template" not in question_json:
             question_json["template"] = template
 
-        try:
-            imgs, paths = load_canonical_images(question_json, images_root, max_images)
-        except Exception as exc:
-            print(f"[warn] {item_id}: canonical image load failed: {exc}", flush=True)
+        if args.no_image:
             imgs, paths = [], []
-
-        if not imgs and not args.no_image:
-            print(f"[warn] {item_id}: no images resolved; skipping item.", flush=True)
-            continue
+        else:
+            imgs, paths = load_canonical_images(question_json, images_root, max_images)
+            if not imgs:
+                raise ValueError(f"{item_id}: no images resolved; aborting instead of silently skipping")
 
         if len(imgs) > max_images:
             print(
@@ -822,16 +816,9 @@ def main():
     print(f"[info] {len(work)} items to process.", flush=True)
 
     if args.dry_run:
-        if work:
-            rec, question_json, imgs, paths = work[0]
-            process_item(
-                rec, question_json, imgs, paths,
-                provider, args.model, args.max_tokens, args.temperature,
-                out_dir, api_clients, dry_run=True
-            )
-            print(f"\n[dry-run] would process {len(work)} items total. Exiting.", flush=True)
-        else:
-            print("[dry-run] no items to process.", flush=True)
+        manifest = out_dir / "input_manifest.jsonl"
+        write_input_manifest(manifest, work, SYSTEM_INSTR, build_user_text)
+        print(f"[dry-run] built {len(work)} inputs; full prompts and image paths: {manifest}")
         return
 
     # --- run loop (serial or threaded) ---

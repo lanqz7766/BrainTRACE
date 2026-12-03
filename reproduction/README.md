@@ -1,4 +1,4 @@
-# `reproduction/` — Render images, run end-to-end pipeline
+# `reproduction/` — Render inputs and run single-turn evaluation
 
 ## Files
 
@@ -6,8 +6,8 @@
 |---|---|
 | `render_images.py` | Reads BrainTRACE per-item metadata from `data/test.parquet`, pulls the corresponding MR-RATE study/series/timepoints, applies the per-item `slice_selection_rule`, and writes deterministic PNG mosaics to the canonical `image_relpaths[0]` directory and (for the 3D track) a `.npy` volume to the canonical `volume_relpath`. |
 | `render_volume_utils.py` | Volume-stack builder used by `render_images.py` for the 3D track. |
-| `reproduce.sh` | Glue script that runs render → infer → score for a single model. |
-| `leaderboard_runs.csv` | Cost / wall-time / config record for every model in the published leaderboard. |
+| `reproduce.sh` | Selects single-turn items and runs render → infer → score, or dry-run / score-only. |
+| `leaderboard_runs.csv` | Historical cost/summary ledger; see the recovered Qwen settings for partition-specific details. |
 
 ## Rendering imagery from MR-RATE
 
@@ -75,35 +75,107 @@ needed to render BrainTRACE evidence, scope your MR-RATE pull to the 1,778
 `patient_uid` values (or the 7,299 `(patient_uid, study_uid)` pairs)
 listed in those manifests.
 
-## End-to-end pipeline
+## Single-turn runner
 
-`reproduce.sh` runs render → infer → score for a single model:
+`reproduce.sh` supports **single-turn broadQA and 3D** through the API or Qwen
+adapter. The 70 case-reasoning rows are excluded; the legacy chain wrapper is
+not invoked. Closed-form questions/scoring are the default. `--mode open` or
+`--mode all` explicitly enables open-ended questions and LLM-judge scoring.
+
+### Inspect inputs without inference
+
+After rendering the requested PNGs, run:
 
 ```bash
-./reproduction/reproduce.sh gpt-5.4
-./reproduction/reproduce.sh gemini-2.5-pro --out ./outputs/gemini
-./reproduction/reproduce.sh claude-opus-4-6 --dataset ./bt_data --mr-rate ./mr_rate
+bash reproduction/reproduce.sh gpt-5.4 \
+  --dataset ./braintrace_dataset --dry-run --max-items 3
+
+bash reproduction/reproduce.sh Qwen/Qwen3-VL-8B-Instruct \
+  --dataset ./braintrace_dataset --template L4.5 --track broadQA \
+  --max-images 6 --max-items 3 --dry-run
 ```
 
-Phases can be skipped:
+The bundled `metadata_v1.0.3.jsonl` is passed automatically. Override it with
+`--metadata-file` for a different matching dataset. These commands need no API
+key, GPU or model download; they do need the rendered PNGs. They write the full
+system/user text and ordered image paths to
+`outputs/<model>/main_outputs/input_manifest.jsonl`. Dry-run never renders,
+infers or scores; a missing input is an error, not a skipped question.
+
+### Run a supported single-turn evaluation
 
 ```bash
-./reproduction/reproduce.sh gpt-5.4 --render-only   # just render images
-./reproduction/reproduce.sh gpt-5.4 --score-only    # skip render + infer
+# Uses existing rendered PNGs; calls the selected API and scores closed questions.
+bash reproduction/reproduce.sh gpt-5.4 \
+  --dataset ./braintrace_dataset --skip-render --max-items 3 \
+  --reasoning-effort medium
+
+# Qwen requires vLLM, compatible Transformers/model weights, and a suitable GPU.
+bash reproduction/reproduce.sh Qwen/Qwen3-VL-8B-Instruct \
+  --dataset ./braintrace_dataset --skip-render \
+  --template L4.5 --track broadQA --max-images 6
 ```
 
-For open-weight models the script expects you to drop a
-`./outputs/<model>/predictions.jsonl` produced by your own adapter and
-will only run the render + score phases.
+Remove `--skip-render` and supply `--mr-rate ./mr_rate` to render the selected
+items first. Rendering always checks the selected set with `--only-missing`;
+one existing PNG no longer makes the script assume every item is rendered.
+Use `--render-only` to stop after rendering. Selection does not alter MRI slice
+rules or the source Parquet.
 
-## Cost & wall-time reference
+For 3D, specify the desired image budget and context explicitly, for example
+`--track 3D --max-images 24 --max-model-len 32768 --gpu-mem-util 0.88`.
+This is a current-input configuration, not a claim that every historical run
+used those settings. See [historical Qwen configurations](../docs/OPEN_WEIGHT_ADAPTERS.md)
+for the 6/48/24 caps, pilot reuse and exact recorded RSP image lists.
 
-`leaderboard_runs.csv` records, for every model in the published
-leaderboard:
+### Score existing predictions without rendering or inference
 
-- adapter flags (max-tokens, temperature, parallel, reasoning-effort)
-- inference cost in USD (API) or GPU-hours (open-weight)
-- wall-time per phase (render / infer / score)
-- total wall-time
+```bash
+# A self-contained 143-item RSP scoring check; no MRI, GPU, API key or judge.
+bash reproduction/reproduce.sh qwen25-saved \
+  --dataset ./braintrace_dataset --template L4.5 --score-only \
+  --predictions reproduction/original_predictions/qwen25vl_7b/rsp.jsonl
 
-Use this file to budget a re-run before firing it.
+bash reproduction/reproduce.sh qwen3-saved \
+  --dataset ./braintrace_dataset --template L4.5 --score-only \
+  --predictions reproduction/original_predictions/qwen3vl_8b/rsp.jsonl
+```
+
+Expected counts are 97 broadQA + 46 3D. Qwen2.5 scores 37/97 + 18/46 =
+**55/143 (38.5%)**; Qwen3 scores 28/97 + 9/46 = **37/143 (25.9%)**.
+The unified scorer reports per-track results in `scores/summary.json`;
+`rescore_rsp.py` additionally reports the pooled percentage directly.
+
+Without `--predictions`, score-only uses `outputs/<model>/main_outputs`.
+Use the same filters as the inference run. Partial prediction coverage is
+reported by the scorer; missing predictions are excluded by the existing
+scoring contract, not counted as successful evaluations.
+
+### Selection, output paths and costs
+
+- `--mode closed|open|all` chooses answer types; default `closed` never calls a judge.
+- `--track broadQA|3D|all`, `--template L4.5`, `--item-prefix bulk_v1_`, and
+  `--max-items N` select items before any phase. No matching items is an error.
+- The identical subset is written to
+  `<out-base>/<model>/selected_dataset/data/test.parquet` and used by rendering,
+  inference and scoring. The original dataset stays unchanged.
+- `--out DIR` sets the **base** directory; model names with a slash create nested
+  directories, e.g. `DIR/Qwen/Qwen3-VL-8B-Instruct/`. Supply a new base when
+  changing filters or settings; normal inference skips existing prediction files.
+- Paths are relative to the caller's working directory. The script itself can
+  be invoked by absolute path from outside the repository.
+- Open/all scoring uses the specified `--judge-model` and its API credentials.
+  API inference also needs that provider's credentials. Dry-run and closed
+  score-only do neither.
+- `--dry-run`, `--render-only`, and `--score-only` are mutually exclusive.
+  `--image-selection-file` is optional for Qwen historical replay; required
+  historical PNGs must actually exist. `bash reproduction/reproduce.sh --help`
+  lists the supported options.
+
+## Cost & historical settings
+
+`leaderboard_runs.csv` is an older cost/summary ledger, not a complete runtime
+lockfile. Use the [Qwen guide](../docs/OPEN_WEIGHT_ADAPTERS.md) for recovered
+partition-specific settings and their evidence limits. Model inference was not
+rerun as part of the local input/entry-point repair; saved-output rescoring is
+distinct from fresh end-to-end inference reproduction.
